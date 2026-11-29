@@ -1,4 +1,4 @@
-use crate::config::{self, Config, ConfigState};
+use crate::config::{self, BackendKind, Config, ConfigState};
 use crate::indexing::store::{path_key, VectorStore};
 use crate::jobs::IndexJobs;
 use crate::lemonade::{ChatModel, LemonadeClient};
@@ -21,8 +21,6 @@ pub struct IndexStatus {
     pub resident_bytes: usize,
 }
 
-/// Async so it runs off the main thread — it contends for the store mutex with
-/// indexing, and blocking the UI thread on that lock freezes the window and tray.
 #[tauri::command]
 pub async fn get_index_status(store: State<'_, VectorStore>) -> Result<IndexStatus, String> {
     let (files, chunks) = store.stats();
@@ -33,8 +31,6 @@ pub async fn get_index_status(store: State<'_, VectorStore>) -> Result<IndexStat
     })
 }
 
-/// Reports (and clears) a problem loading the index at startup, so a corrupt or
-/// version-mismatched index is visible rather than silently appearing as "0 files".
 #[tauri::command]
 pub async fn take_index_load_error(store: State<'_, VectorStore>) -> Result<Option<String>, String> {
     Ok(store.take_load_error())
@@ -48,8 +44,6 @@ pub async fn remove_folder(
     jobs: State<'_, IndexJobs>,
     folder: String,
 ) -> Result<Config, String> {
-    // Call off any running index for this folder *before* purging. The store rechecks
-    // the flag under its own lock, so the job cannot write chunks after the purge.
     jobs.cancel(&folder);
 
     let remaining = {
@@ -59,8 +53,6 @@ pub async fn remove_folder(
         config::save(&cfg).map_err(|e| e.to_string())?;
         cfg.folders.clone()
     };
-    // Pass the folders still configured so a nested watched folder is not purged
-    // along with its parent.
     store
         .remove_folder(&folder, &remaining)
         .map_err(|e| e.to_string())?;
@@ -74,16 +66,33 @@ pub async fn index_folder_command(
     app: AppHandle,
     store: State<'_, VectorStore>,
     client: State<'_, LemonadeClient>,
+    config_state: State<'_, ConfigState>,
     jobs: State<'_, IndexJobs>,
     folder: String,
 ) -> Result<IndexStats, String> {
+    let embedding_model = {
+        config_state
+            .0
+            .lock()
+            .unwrap()
+            .effective_embedding_model()
+            .to_string()
+    };
     let token = jobs.start(&folder);
     let _ = app.emit("index-progress", &folder);
     let progress_app = app.clone();
     let on_progress = |p: rag::IndexProgress| {
         let _ = progress_app.emit("index-progress-detail", p);
     };
-    let result = rag::index_folder(&store, &client, &folder, &token, &on_progress).await;
+    let result = rag::index_folder_with_embedding(
+        &store,
+        &client,
+        &folder,
+        &embedding_model,
+        &token,
+        &on_progress,
+    )
+    .await;
     jobs.finish(&folder, &token);
 
     let _ = app.emit("index-updated", store.stats());
@@ -105,24 +114,21 @@ pub async fn ask_question(
     config_state: State<'_, ConfigState>,
     question: String,
 ) -> Result<AskResponse, String> {
-    // Read the pick and release the lock before awaiting — holding a std Mutex across
-    // an await would let a slow answer block every other config reader.
-    let chat_model = { config_state.0.lock().unwrap().chat_model.clone() };
-    rag::ask(&store, &client, &question, &chat_model).await
+    let (chat_model, embedding_model) = {
+        let cfg = config_state.0.lock().unwrap();
+        (
+            cfg.chat_model.clone(),
+            cfg.effective_embedding_model().to_string(),
+        )
+    };
+    rag::ask_with_embedding(&store, &client, &question, &chat_model, &embedding_model).await
 }
 
-/// The generation models installed in Lemonade that fit under the memory cap.
 #[tauri::command]
 pub async fn list_chat_models(client: State<'_, LemonadeClient>) -> Result<Vec<ChatModel>, String> {
     client.list_chat_models().await
 }
 
-/// Switches the model used for answers, taking effect on the next question.
-///
-/// The requested model is checked against the same live list the picker is built from
-/// rather than trusted. Enforcing the cap only in the UI would make it a presentational
-/// detail, and a stale window could otherwise still select a model that has since been
-/// uninstalled — which would surface as a failed answer rather than a clear error.
 #[tauri::command]
 pub async fn set_chat_model(
     config_state: State<'_, ConfigState>,
@@ -132,7 +138,7 @@ pub async fn set_chat_model(
     let available = client.list_chat_models().await?;
     if !available.iter().any(|m| m.id == model) {
         return Err(format!(
-            "{model} is not an installed model that fits the memory limit — pick one of: {}",
+            "{model} is not an available model — pick one of: {}",
             available
                 .iter()
                 .map(|m| m.id.as_str())
@@ -143,6 +149,47 @@ pub async fn set_chat_model(
 
     let mut cfg = config_state.0.lock().unwrap();
     cfg.chat_model = model;
+    config::save(&cfg).map_err(|e| e.to_string())?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+pub async fn set_backend_config(
+    config_state: State<'_, ConfigState>,
+    client: State<'_, LemonadeClient>,
+    backend: BackendKind,
+    base_url: String,
+    embedding_model: Option<String>,
+    api_key: Option<String>,
+) -> Result<Config, String> {
+    let clean_url = base_url.trim().trim_end_matches('/').to_string();
+    let final_url = if clean_url.is_empty() {
+        backend.default_url().to_string()
+    } else {
+        clean_url
+    };
+
+    let clean_key = api_key.and_then(|k| {
+        let t = k.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
+
+    client.configure(backend, final_url.clone(), clean_key.clone());
+
+    let mut cfg = config_state.0.lock().unwrap();
+    cfg.backend = backend;
+    cfg.lemonade_url = final_url;
+    cfg.api_key = clean_key;
+    if let Some(emb) = embedding_model {
+        let trimmed = emb.trim().to_string();
+        cfg.embedding_model = if trimmed.is_empty() {
+            backend.default_embedding_model().to_string()
+        } else {
+            trimmed
+        };
+    } else {
+        cfg.embedding_model = backend.default_embedding_model().to_string();
+    }
     config::save(&cfg).map_err(|e| e.to_string())?;
     Ok(cfg.clone())
 }
@@ -161,8 +208,6 @@ pub fn add_folder_dialog(app: AppHandle) {
                 let added = {
                     let state = app_for_cb.state::<ConfigState>();
                     let mut cfg = state.0.lock().unwrap();
-                    // Compare normalised: on Windows the picker can hand back the same
-                    // folder under a different case than the one already configured.
                     let key = path_key(&path_str);
                     let is_new = !cfg.folders.iter().any(|f| path_key(f) == key);
                     if is_new {

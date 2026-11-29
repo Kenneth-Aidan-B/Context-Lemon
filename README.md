@@ -64,6 +64,37 @@ automatically. Ask:
 The expected answer is port `7913`, with `sample/faq.md` ranked among the citations.
 This is a real quality-test case, not a hard-coded response.
 
+### Terminal UI & CLI (`context-lemon-tui`)
+
+For headless Linux servers, WSL, SSH sessions, or keyboard-driven workflows, download the standalone `context-lemon-tui` binary from [Releases](https://github.com/Kenneth-Aidan-B/Context-Lemon/releases) (available for Linux `x86_64`, Windows `x86_64`, and macOS `arm64`):
+
+```bash
+# Launch the interactive terminal UI
+./context-lemon-tui
+
+# Or use one-shot CLI flags
+./context-lemon-tui --status
+./context-lemon-tui --backend ollama --index ./sample
+./context-lemon-tui --backend ollama --ask "What port does the Nightingale gateway listen on?"
+```
+
+Interactive keybindings: `/` (ask), `a` (add & index folder), `d` (remove folder), `r` (re-index), `b` (cycle backend), `u` (edit URL), `e` (edit embedding model), `m` (cycle chat model), `q` (quit).
+
+### Supported Inference Backends
+
+Context-Lemon works with [AMD Lemonade](https://lemonade-server.ai/) by default and also supports **Ollama**, **vLLM**, and **SGLang** via the GUI backend switcher or the TUI (`[b]` / `--backend`):
+
+| Backend | Default Base URL | Default Embedding Model |
+| --- | --- | --- |
+| **Lemonade** (default) | `http://localhost:13305/v1` | `nomic-embed-text-v1-GGUF` |
+| **Ollama** | `http://localhost:11434/v1` | `nomic-embed-text` |
+| **vLLM** | `http://localhost:8000/v1` | `BAAI/bge-small-en-v1.5` |
+| **SGLang** | `http://localhost:30000/v1` | `BAAI/bge-small-en-v1.5` |
+
+### Linux & macOS Desktop Installers
+
+Release tags (`v*`) build desktop packages for Linux (`.deb`, `.AppImage`, `.rpm`), Windows (`.msi`, `.exe`), and macOS (`.dmg`) via GitHub Actions.
+
 ## Supported files and limits
 
 Context-Lemon currently indexes UTF-8 text files with the following extensions:
@@ -375,7 +406,16 @@ The production executable is written to
 `src-tauri/target/release/lemonade-context-engine.exe`; `Context-Lemon` is the
 user-facing application and bundle name.
 
+To build only the headless TUI binary on Linux, macOS, or Windows without WebKit/GUI dependencies:
+
+```bash
+cd src-tauri
+cargo build --release --no-default-features --features tui --bin context-lemon-tui
+```
+
 ## Release status
+
+Version `0.4.0` adds multi-backend inference support (**Ollama**, **vLLM**, and **SGLang** alongside **Lemonade**), a standalone **`context-lemon-tui`** terminal interface and CLI (`ratatui`), and a multi-OS GitHub Actions release workflow for Linux (`.deb`, `.AppImage`, `.rpm`), Windows, macOS, and TUI binaries.
 
 Version `0.3.0` adds an in-app model picker and changes the default answer model from
 `Qwen3-0.6B-GGUF` to `Bonsai-8B-gguf`. The picker offers every installed generation

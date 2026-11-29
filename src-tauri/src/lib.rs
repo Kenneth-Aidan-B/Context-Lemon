@@ -1,27 +1,39 @@
+#[cfg(feature = "gui")]
 mod commands;
-mod config;
+pub mod config;
 pub mod indexing;
 pub mod jobs;
 pub mod lemonade;
 pub mod rag;
+#[cfg(feature = "gui")]
 pub mod watcher;
 
+#[cfg(feature = "gui")]
 use config::ConfigState;
+#[cfg(feature = "gui")]
 use indexing::store::VectorStore;
+#[cfg(feature = "gui")]
 use jobs::IndexJobs;
+#[cfg(feature = "gui")]
 use lemonade::LemonadeClient;
+#[cfg(feature = "gui")]
 use std::sync::Mutex;
+#[cfg(feature = "gui")]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+#[cfg(feature = "gui")]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(feature = "gui")]
 use tauri::{Emitter, Manager, WindowEvent};
 
 /// Passed by the autostart registration so a login launch can go straight to the tray.
+#[cfg(feature = "gui")]
 const AUTOSTART_FLAG: &str = "--autostart";
 
+#[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let config = config::load();
-    let lemonade_url = config.lemonade_url.clone();
+    let client = LemonadeClient::from_config(&config);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -35,7 +47,7 @@ pub fn run() {
         ))
         .manage(ConfigState(Mutex::new(config)))
         .manage(VectorStore::open(config::index_path()))
-        .manage(LemonadeClient::new(lemonade_url))
+        .manage(client)
         .manage(IndexJobs::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
@@ -48,6 +60,7 @@ pub fn run() {
             commands::check_lemonade,
             commands::list_chat_models,
             commands::set_chat_model,
+            commands::set_backend_config,
         ])
         .setup(|app| {
             let show_i = MenuItem::with_id(app, "show", "Open", true, None::<&str>)?;
@@ -117,34 +130,27 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
-/// Resolve `..` segments so the path shown in the UI (and stored in config) is the
-/// real location. `canonicalize` does that but returns a `\\?\` verbatim path on
-/// Windows, which is correct yet unreadable, so strip that prefix for display.
+#[cfg(feature = "gui")]
 fn tidy_path(path: std::path::PathBuf) -> std::path::PathBuf {
     let Ok(canonical) = path.canonicalize() else {
         return path;
     };
     let text = canonical.to_string_lossy().to_string();
     match text.strip_prefix(r"\\?\") {
-        // Leave UNC verbatim paths alone — stripping would turn \\?\UNC\srv\share
-        // into the invalid UNC\srv\share.
         Some(rest) if !rest.starts_with("UNC\\") => std::path::PathBuf::from(rest),
         _ => canonical,
     }
 }
 
+#[cfg(feature = "gui")]
 fn locate_sample_folder(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     if let Ok(resource_dir) = app.path().resource_dir() {
-        // Tauri rewrites the `..` in the `"../sample"` resource entry to `_up_`, so the
-        // bundled copy lands at <resources>/_up_/sample, not <resources>/sample.
         for candidate in [resource_dir.join("_up_").join("sample"), resource_dir.join("sample")] {
             if candidate.exists() {
                 return Some(tidy_path(candidate));
             }
         }
     }
-    // Dev-only fallback: an absolute compile-time path that exists on the build
-    // machine. Never present in a packaged install.
     let dev_candidate = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sample");
     if dev_candidate.exists() {
         return Some(tidy_path(dev_candidate));
@@ -152,12 +158,21 @@ fn locate_sample_folder(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Shared indexing job so the tray, the frontend command and startup all report
-/// progress the same way.
+#[cfg(feature = "gui")]
 pub(crate) async fn run_index_job(app: &tauri::AppHandle, folder: &str) {
     let store = app.state::<VectorStore>();
     let client = app.state::<LemonadeClient>();
+    let config_state = app.state::<ConfigState>();
     let jobs = app.state::<IndexJobs>();
+
+    let embedding_model = {
+        config_state
+            .0
+            .lock()
+            .unwrap()
+            .effective_embedding_model()
+            .to_string()
+    };
 
     let token = jobs.start(folder);
     let _ = app.emit("index-progress", folder);
@@ -165,7 +180,15 @@ pub(crate) async fn run_index_job(app: &tauri::AppHandle, folder: &str) {
     let on_progress = |p: rag::IndexProgress| {
         let _ = progress_app.emit("index-progress-detail", p);
     };
-    let result = rag::index_folder(&store, &client, folder, &token, &on_progress).await;
+    let result = rag::index_folder_with_embedding(
+        &store,
+        &client,
+        folder,
+        &embedding_model,
+        &token,
+        &on_progress,
+    )
+    .await;
     jobs.finish(folder, &token);
 
     match result {
@@ -179,11 +202,7 @@ pub(crate) async fn run_index_job(app: &tauri::AppHandle, folder: &str) {
     }
 }
 
-/// Register the bundled sample folder on first run, and index any configured folder
-/// that has no chunks yet. The second half matters: if the very first index failed
-/// (e.g. Lemonade wasn't running), the folder is already saved to config, so gating
-/// purely on "config is empty" would leave it registered but never indexed with no
-/// way back short of deleting config.json.
+#[cfg(feature = "gui")]
 fn seed_and_backfill_index(app: &tauri::AppHandle) {
     let config_state = app.state::<ConfigState>();
 
@@ -207,8 +226,6 @@ fn seed_and_backfill_index(app: &tauri::AppHandle) {
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        // Only backfill when there is nothing indexed at all; a populated index is
-        // refreshed by the watcher / explicit re-index rather than on every launch.
         if !index_is_empty {
             return;
         }

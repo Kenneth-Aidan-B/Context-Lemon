@@ -3,9 +3,74 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendKind {
+    #[default]
+    Lemonade,
+    Ollama,
+    Vllm,
+    Sglang,
+}
+
+impl BackendKind {
+    pub const ALL: [BackendKind; 4] = [
+        BackendKind::Lemonade,
+        BackendKind::Ollama,
+        BackendKind::Vllm,
+        BackendKind::Sglang,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            BackendKind::Lemonade => "Lemonade",
+            BackendKind::Ollama => "Ollama",
+            BackendKind::Vllm => "vLLM",
+            BackendKind::Sglang => "SGLang",
+        }
+    }
+
+    pub fn default_url(self) -> &'static str {
+        match self {
+            BackendKind::Lemonade => "http://localhost:13305/v1",
+            BackendKind::Ollama => "http://localhost:11434/v1",
+            BackendKind::Vllm => "http://localhost:8000/v1",
+            BackendKind::Sglang => "http://localhost:30000/v1",
+        }
+    }
+
+    pub fn default_embedding_model(self) -> &'static str {
+        match self {
+            BackendKind::Lemonade => crate::rag::EMBEDDING_MODEL,
+            BackendKind::Ollama => "nomic-embed-text",
+            BackendKind::Vllm => "BAAI/bge-small-en-v1.5",
+            BackendKind::Sglang => "BAAI/bge-small-en-v1.5",
+        }
+    }
+
+    pub fn default_chat_model(self) -> &'static str {
+        match self {
+            BackendKind::Lemonade => crate::rag::DEFAULT_CHAT_MODEL,
+            BackendKind::Ollama => "llama3.2:3b",
+            BackendKind::Vllm | BackendKind::Sglang => "",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            BackendKind::Lemonade => BackendKind::Ollama,
+            BackendKind::Ollama => BackendKind::Vllm,
+            BackendKind::Vllm => BackendKind::Sglang,
+            BackendKind::Sglang => BackendKind::Lemonade,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
     pub folders: Vec<String>,
+    #[serde(default)]
+    pub backend: BackendKind,
     #[serde(default = "default_lemonade_url")]
     pub lemonade_url: String,
     /// The generation model answers are produced with. Defaulted rather than optional
@@ -13,22 +78,44 @@ pub struct Config {
     /// load instead of deserialising into an empty model name.
     #[serde(default = "default_chat_model")]
     pub chat_model: String,
+    #[serde(default = "default_embedding_model")]
+    pub embedding_model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 fn default_lemonade_url() -> String {
-    "http://localhost:13305/v1".to_string()
+    BackendKind::Lemonade.default_url().to_string()
 }
 
 fn default_chat_model() -> String {
     crate::rag::DEFAULT_CHAT_MODEL.to_string()
 }
 
+fn default_embedding_model() -> String {
+    crate::rag::EMBEDDING_MODEL.to_string()
+}
+
+impl Config {
+    pub fn effective_embedding_model(&self) -> &str {
+        let trimmed = self.embedding_model.trim();
+        if trimmed.is_empty() {
+            self.backend.default_embedding_model()
+        } else {
+            trimmed
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
             folders: Vec::new(),
+            backend: BackendKind::Lemonade,
             lemonade_url: default_lemonade_url(),
             chat_model: default_chat_model(),
+            embedding_model: default_embedding_model(),
+            api_key: None,
         }
     }
 }
@@ -67,37 +154,43 @@ pub fn save(config: &Config) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// Every config.json written before the model picker existed lacks `chat_model`.
-    /// Without a serde default those files would deserialize the field as empty and the
-    /// app would ask Lemonade to generate with a model named "", so this is the upgrade
-    /// path for existing installs rather than a formality.
     #[test]
     fn a_config_written_before_the_picker_existed_gains_the_default_model() {
-        // The backslash is escaped for JSON, so the folder really is `D:\notes`. Written
-        // unescaped, JSON would read `\n` as a newline and this would quietly assert on
-        // a path that no filesystem could produce.
         let old = r#"{"folders":["D:\\notes"],"lemonade_url":"http://localhost:13305/v1"}"#;
         let config: Config = serde_json::from_str(old).expect("old configs must still load");
         assert_eq!(config.chat_model, crate::rag::DEFAULT_CHAT_MODEL);
+        assert_eq!(config.backend, BackendKind::Lemonade);
+        assert_eq!(config.effective_embedding_model(), crate::rag::EMBEDDING_MODEL);
         assert_eq!(config.folders, vec![r"D:\notes".to_string()]);
     }
 
-    /// A config predating the URL field too must not lose the model default.
     #[test]
     fn a_minimal_config_gets_both_defaults() {
         let config: Config = serde_json::from_str(r#"{"folders":[]}"#).unwrap();
         assert_eq!(config.chat_model, crate::rag::DEFAULT_CHAT_MODEL);
         assert_eq!(config.lemonade_url, default_lemonade_url());
+        assert_eq!(config.backend, BackendKind::Lemonade);
     }
 
-    /// A model the user picked must survive a save/load cycle, or the choice would
-    /// silently revert to the default on every restart.
     #[test]
     fn a_chosen_model_survives_a_round_trip() {
         let mut config = Config::default();
         config.chat_model = "Qwen3-1.7B-GGUF".to_string();
+        config.backend = BackendKind::Ollama;
+        config.lemonade_url = BackendKind::Ollama.default_url().to_string();
+        config.embedding_model = "nomic-embed-text".to_string();
         let raw = serde_json::to_string(&config).unwrap();
         let restored: Config = serde_json::from_str(&raw).unwrap();
         assert_eq!(restored.chat_model, "Qwen3-1.7B-GGUF");
+        assert_eq!(restored.backend, BackendKind::Ollama);
+        assert_eq!(restored.effective_embedding_model(), "nomic-embed-text");
+    }
+
+    #[test]
+    fn empty_embedding_model_falls_back_to_backend_default() {
+        let mut config = Config::default();
+        config.backend = BackendKind::Ollama;
+        config.embedding_model = "   ".to_string();
+        assert_eq!(config.effective_embedding_model(), "nomic-embed-text");
     }
 }

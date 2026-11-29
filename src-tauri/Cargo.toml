@@ -1,38 +1,51 @@
 [package]
 name = "lemonade-context-engine"
-version = "0.3.0"
-description = "A fully local folder-aware RAG and memory layer for AMD Lemonade"
+version = "0.4.0"
+description = "A fully local folder-aware RAG and memory layer for Lemonade, Ollama, vLLM, and SGLang"
 authors = ["Kenneth Aidan B"]
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Kenneth-Aidan-B/Context-Lemon"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
 [lib]
-# The `_lib` suffix may seem redundant but it is necessary
-# to make the lib name unique and wouldn't conflict with the bin name.
-# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "lemonade_context_engine_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+name = "context-lemon-tui"
+path = "src/bin/tui.rs"
+required-features = ["tui"]
+
+[features]
+default = ["gui"]
+gui = [
+    "dep:tauri",
+    "dep:tauri-build",
+    "dep:tauri-plugin-opener",
+    "dep:tauri-plugin-dialog",
+    "dep:tauri-plugin-autostart",
+    "dep:notify",
+]
+tui = ["dep:ratatui", "dep:crossterm"]
+
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = [], optional = true }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-opener = "2"
-tauri-plugin-dialog = "2"
-tauri-plugin-autostart = "2"
+tauri = { version = "2", features = ["tray-icon"], optional = true }
+tauri-plugin-opener = { version = "2", optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-autostart = { version = "2", optional = true }
+notify = { version = "6", optional = true }
+ratatui = { version = "0.29", optional = true }
+crossterm = { version = "0.28", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
 reqwest = { version = "0.12", default-features = false, features = ["json", "http2"] }
 ignore = "0.4"
 bincode = "1"
-notify = "6"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "macros", "rt-multi-thread"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

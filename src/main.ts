@@ -1,10 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+type BackendKind = "lemonade" | "ollama" | "vllm" | "sglang";
+
 interface Config {
   folders: string[];
+  backend: BackendKind;
   lemonade_url: string;
   chat_model: string;
+  embedding_model: string;
 }
 
 // One generation model Lemonade has installed that fits under the memory cap.
@@ -14,6 +18,7 @@ interface ChatModel {
   estimated_ram_gb: number;
   light: boolean;
   max_context_window: number | null;
+  size_known: boolean;
 }
 
 interface IndexStatus {
@@ -68,6 +73,10 @@ const sourcesBox = document.querySelector<HTMLDivElement>("#sources-box")!;
 const sourcesList = document.querySelector<HTMLUListElement>("#sources-list")!;
 const modelSelect = document.querySelector<HTMLSelectElement>("#model-select")!;
 const modelHintEl = document.querySelector<HTMLParagraphElement>("#model-hint")!;
+const backendSelect = document.querySelector<HTMLSelectElement>("#backend-select")!;
+const backendUrlInput = document.querySelector<HTMLInputElement>("#backend-url")!;
+const embedModelInput = document.querySelector<HTMLInputElement>("#embed-model-input")!;
+const backendSaveBtn = document.querySelector<HTMLButtonElement>("#backend-save-btn")!;
 
 function appendInlineMarkup(parent: HTMLElement, text: string) {
   // Render only the two inline forms the local models use reliably. Building DOM
@@ -214,10 +223,24 @@ function renderFolders(config: Config) {
   }
 }
 
+const BACKEND_DEFAULTS: Record<BackendKind, { url: string; embed: string }> = {
+  lemonade: { url: "http://localhost:13305/v1", embed: "nomic-embed-text-v1-GGUF" },
+  ollama: { url: "http://localhost:11434/v1", embed: "nomic-embed-text" },
+  vllm: { url: "http://localhost:8000/v1", embed: "BAAI/bge-small-en-v1.5" },
+  sglang: { url: "http://localhost:30000/v1", embed: "BAAI/bge-small-en-v1.5" },
+};
+
+function renderBackendConfig(config: Config) {
+  backendSelect.value = config.backend ?? "lemonade";
+  backendUrlInput.value = config.lemonade_url;
+  embedModelInput.value = config.embedding_model ?? BACKEND_DEFAULTS[backendSelect.value as BackendKind].embed;
+}
+
 async function refreshConfig() {
   try {
     const config = await invoke<Config>("get_config");
     renderFolders(config);
+    renderBackendConfig(config);
   } catch (err) {
     indexStatusEl.textContent = `Could not load config: ${err}`;
   }
@@ -260,10 +283,9 @@ function renderModelOptions(models: ChatModel[], selected: string) {
   }
 
   const groups: [string, ChatModel[]][] = [
-    ["Runs light — under 2 GB", models.filter((m) => m.light)],
-    // "up to", not "under": the cap itself is inclusive, so a model estimated at
-    // exactly 6 GB is offered and the label has to say so.
-    ["Needs more room — up to 6 GB", models.filter((m) => !m.light)],
+    ["Runs light — under 2 GB", models.filter((m) => m.size_known && m.light)],
+    ["Needs more room — up to 6 GB", models.filter((m) => m.size_known && !m.light)],
+    ["Available models", models.filter((m) => !m.size_known)],
   ];
   for (const [label, group] of groups) {
     if (group.length === 0) continue;
@@ -272,7 +294,9 @@ function renderModelOptions(models: ChatModel[], selected: string) {
     for (const model of group) {
       const option = document.createElement("option");
       option.value = model.id;
-      option.textContent = `${model.id} — ~${model.estimated_ram_gb.toFixed(2)} GB while running`;
+      option.textContent = model.size_known
+        ? `${model.id} — ~${model.estimated_ram_gb.toFixed(2)} GB while running`
+        : model.id;
       optgroup.append(option);
     }
     modelSelect.append(optgroup);
@@ -300,6 +324,10 @@ function renderModelHint(models: ChatModel[], selected: string) {
   const context = model.max_context_window
     ? ` · ${Math.round(model.max_context_window / 1024)}K context`
     : "";
+  if (!model.size_known) {
+    modelHintEl.textContent = `Using ${model.id}${context}. (${models.length} model(s) reported by backend)`;
+    return;
+  }
   const light = models.filter((m) => m.light).length;
   modelHintEl.textContent =
     `${model.size_gb.toFixed(2)} GB on disk · ~${model.estimated_ram_gb.toFixed(2)} GB while running` +
@@ -440,3 +468,27 @@ refreshConfig();
 refreshIndexStatus().then(reportIndexLoadError);
 checkLemonade();
 refreshModels();
+
+backendSelect.addEventListener("change", () => {
+  const kind = backendSelect.value as BackendKind;
+  backendUrlInput.value = BACKEND_DEFAULTS[kind].url;
+  embedModelInput.value = BACKEND_DEFAULTS[kind].embed;
+});
+
+backendSaveBtn.addEventListener("click", async () => {
+  backendSaveBtn.disabled = true;
+  try {
+    await invoke<Config>("set_backend_config", {
+      backend: backendSelect.value,
+      baseUrl: backendUrlInput.value,
+      embeddingModel: embedModelInput.value,
+      apiKey: null,
+    });
+    await checkLemonade();
+    await refreshModels();
+  } catch (err) {
+    statusEl.textContent = `Could not update backend: ${err}`;
+  } finally {
+    backendSaveBtn.disabled = false;
+  }
+});

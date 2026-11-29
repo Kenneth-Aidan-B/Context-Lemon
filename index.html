@@ -25,6 +25,21 @@
       </section>
 
       <section>
+        <h2>Inference Backend</h2>
+        <div class="backend-row">
+          <select id="backend-select" aria-label="Inference backend">
+            <option value="lemonade">Lemonade (localhost:13305)</option>
+            <option value="ollama">Ollama (localhost:11434)</option>
+            <option value="vllm">vLLM (localhost:8000)</option>
+            <option value="sglang">SGLang (localhost:30000)</option>
+          </select>
+          <input id="backend-url" placeholder="http://localhost:13305/v1" autocomplete="off" />
+          <input id="embed-model-input" placeholder="Embedding model" autocomplete="off" />
+          <button id="backend-save-btn" type="button">Apply</button>
+        </div>
+      </section>
+
+      <section>
         <h2>Answer Model</h2>
         <select id="model-select" aria-label="Model used to answer questions" disabled>
           <option>Loading models…</option>

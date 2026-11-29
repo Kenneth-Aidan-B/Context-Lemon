@@ -1,9 +1,18 @@
+use crate::config::{BackendKind, Config};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::RwLock;
 use std::time::Duration;
 
-pub struct LemonadeClient {
+#[derive(Debug, Clone)]
+struct ClientSettings {
+    backend: BackendKind,
     base_url: String,
+    api_key: Option<String>,
+}
+
+pub struct LemonadeClient {
+    settings: RwLock<ClientSettings>,
     http: reqwest::Client,
 }
 
@@ -72,21 +81,84 @@ struct ModelsResponse {
 #[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct ChatModel {
     pub id: String,
-    /// Weights on disk, in GB, exactly as Lemonade reports them.
-    ///
-    /// For a model with several checkpoint components this covers all of them, which
-    /// can overstate what a chat actually loads — `Gemma-4-E2B-it-GGUF` reports 3.81 GB
-    /// including an `mmproj` vision projector, but measures 3.17 GB resident for text.
-    /// The estimate below is therefore conservative for multi-component models, which
-    /// is the safe direction: it may withhold a model that would have fit, but it never
-    /// offers one that will not.
     pub size_gb: f64,
-    /// `size_gb` plus the measured runtime allowance — what to expect it to cost while
-    /// loaded, which is the number that actually matters when choosing.
     pub estimated_ram_gb: f64,
-    /// True when this model stays under [`LIGHT_MODEL_RAM_GB`] while running.
     pub light: bool,
     pub max_context_window: Option<u64>,
+    pub size_known: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaTagsResponse {
+    models: Vec<OllamaTag>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaTag {
+    name: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+fn is_likely_non_chat_id(id: &str) -> bool {
+    let lower = id.to_lowercase();
+    lower.contains("embed")
+        || lower.contains("bge-")
+        || lower.contains("minilm")
+        || lower.contains("rerank")
+        || lower.contains("whisper")
+        || lower.contains("kokoro")
+        || lower.contains("tts")
+}
+
+fn select_ollama_chat_models(tags: Vec<OllamaTag>) -> Vec<ChatModel> {
+    const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let mut models: Vec<ChatModel> = tags
+        .into_iter()
+        .filter(|t| !is_likely_non_chat_id(&t.name))
+        .filter_map(|t| {
+            let size_gb = t.size? as f64 / BYTES_PER_GIB;
+            let estimated_ram_gb = size_gb + RUNTIME_OVERHEAD_GB;
+            (estimated_ram_gb <= MAX_MODEL_RAM_GB).then(|| ChatModel {
+                id: t.name,
+                size_gb,
+                estimated_ram_gb,
+                light: estimated_ram_gb < LIGHT_MODEL_RAM_GB,
+                max_context_window: None,
+                size_known: true,
+            })
+        })
+        .collect();
+
+    models.sort_by(|a, b| {
+        a.estimated_ram_gb
+            .partial_cmp(&b.estimated_ram_gb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    models
+}
+
+fn select_openai_chat_models(raw: Vec<RawModel>) -> Vec<ChatModel> {
+    let mut models: Vec<ChatModel> = raw
+        .into_iter()
+        .filter(|m| !is_likely_non_chat_id(&m.id))
+        .filter(|m| {
+            !m.labels
+                .iter()
+                .any(|l| NON_CHAT_LABELS.contains(&l.to_lowercase().as_str()))
+        })
+        .map(|m| ChatModel {
+            id: m.id,
+            size_gb: 0.0,
+            estimated_ram_gb: 0.0,
+            light: false,
+            max_context_window: m.max_context_window,
+            size_known: false,
+        })
+        .collect();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models
 }
 
 /// Narrows Lemonade's full model list to the generation models a user may select.
@@ -113,6 +185,7 @@ fn select_chat_models(raw: Vec<RawModel>) -> Vec<ChatModel> {
                 estimated_ram_gb,
                 light: estimated_ram_gb < LIGHT_MODEL_RAM_GB,
                 max_context_window: m.max_context_window,
+                size_known: true,
             })
         })
         .collect();
@@ -212,18 +285,65 @@ struct ChatMessage {
 
 impl LemonadeClient {
     pub fn new(base_url: String) -> Self {
+        Self::with_backend(BackendKind::Lemonade, base_url, None)
+    }
+
+    pub fn from_config(cfg: &Config) -> Self {
+        Self::with_backend(cfg.backend, cfg.lemonade_url.clone(), cfg.api_key.clone())
+    }
+
+    pub fn with_backend(backend: BackendKind, base_url: String, api_key: Option<String>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()
             .expect("failed to build reqwest client");
-        LemonadeClient { base_url, http }
+        LemonadeClient {
+            settings: RwLock::new(ClientSettings {
+                backend,
+                base_url: base_url.trim_end_matches('/').to_string(),
+                api_key,
+            }),
+            http,
+        }
+    }
+
+    pub fn configure(&self, backend: BackendKind, base_url: String, api_key: Option<String>) {
+        let mut s = self.settings.write().unwrap();
+        s.backend = backend;
+        s.base_url = base_url.trim_end_matches('/').to_string();
+        s.api_key = api_key;
+    }
+
+    fn current_settings(&self) -> ClientSettings {
+        self.settings.read().unwrap().clone()
+    }
+
+    fn auth_header(&self, s: &ClientSettings) -> Option<String> {
+        if let Some(ref k) = s.api_key {
+            if !k.trim().is_empty() {
+                return Some(format!("Bearer {}", k.trim()));
+            }
+        }
+        if s.backend == BackendKind::Lemonade {
+            Some("Bearer lemonade".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder, s: &ClientSettings) -> reqwest::RequestBuilder {
+        match self.auth_header(s) {
+            Some(val) => req.header("Authorization", val),
+            None => req,
+        }
     }
 
     pub async fn embed(&self, texts: &[String], model: &str) -> Result<Vec<Vec<f32>>, String> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let url = format!("{}/embeddings", self.base_url);
+        let s = self.current_settings();
+        let url = format!("{}/embeddings", s.base_url);
 
         // A transient send failure (observed in practice: an isolated dropped loopback
         // connection during a long run, with the server otherwise healthy throughout)
@@ -234,13 +354,10 @@ impl LemonadeClient {
         let mut resp = None;
         let mut send_err = String::new();
         for attempt in 1..=MAX_SEND_ATTEMPTS {
-            match self
-                .http
-                .post(&url)
-                .header("Authorization", "Bearer lemonade")
-                .json(&json!({ "model": model, "input": texts }))
-                .send()
-                .await
+            let req = self
+                .apply_auth(self.http.post(&url), &s)
+                .json(&json!({ "model": model, "input": texts }));
+            match req.send().await
             {
                 Ok(r) => {
                     resp = Some(r);
@@ -269,14 +386,28 @@ impl LemonadeClient {
     /// smallest first. Non-generation models and anything estimated to exceed
     /// [`MAX_MODEL_RAM_GB`] while loaded are filtered out.
     pub async fn list_chat_models(&self) -> Result<Vec<ChatModel>, String> {
-        let url = format!("{}/models", self.base_url);
+        let s = self.current_settings();
+
+        if s.backend == BackendKind::Ollama {
+            let root = s.base_url.trim_end_matches("/v1");
+            let tags_url = format!("{root}/api/tags");
+            if let Ok(resp) = self.apply_auth(self.http.get(&tags_url), &s).send().await {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.text().await {
+                        if let Ok(parsed) = serde_json::from_str::<OllamaTagsResponse>(&body) {
+                            return Ok(select_ollama_chat_models(parsed.models));
+                        }
+                    }
+                }
+            }
+        }
+
+        let url = format!("{}/models", s.base_url);
         let resp = self
-            .http
-            .get(&url)
-            .header("Authorization", "Bearer lemonade")
+            .apply_auth(self.http.get(&url), &s)
             .send()
             .await
-            .map_err(|e| format!("could not reach Lemonade to list models: {e}"))?;
+            .map_err(|e| format!("could not reach {} to list models: {e}", s.backend.display_name()))?;
 
         let status = resp.status();
         let body = resp
@@ -289,11 +420,18 @@ impl LemonadeClient {
 
         let parsed: ModelsResponse = serde_json::from_str(&body)
             .map_err(|e| format!("failed to parse the model list: {e}"))?;
-        Ok(select_chat_models(parsed.data))
+
+        match s.backend {
+            BackendKind::Lemonade => Ok(select_chat_models(parsed.data)),
+            BackendKind::Ollama | BackendKind::Vllm | BackendKind::Sglang => {
+                Ok(select_openai_chat_models(parsed.data))
+            }
+        }
     }
 
     pub async fn chat(&self, model: &str, system: &str, user: &str) -> Result<String, String> {
-        let url = format!("{}/chat/completions", self.base_url);
+        let s = self.current_settings();
+        let url = format!("{}/chat/completions", s.base_url);
         let user_content = if understands_no_think(model) {
             format!("{user}\n/no_think")
         } else {
@@ -301,9 +439,7 @@ impl LemonadeClient {
         };
 
         let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", "Bearer lemonade")
+            .apply_auth(self.http.post(&url), &s)
             .json(&json!({
                 "model": model,
                 "stream": false,
@@ -344,14 +480,28 @@ impl LemonadeClient {
     }
 
     pub async fn is_reachable(&self) -> bool {
-        let url = format!("{}/models", self.base_url);
-        self.http
-            .get(&url)
-            .header("Authorization", "Bearer lemonade")
+        let s = self.current_settings();
+        let url = format!("{}/models", s.base_url);
+        if self
+            .apply_auth(self.http.get(&url), &s)
             .send()
             .await
             .map(|r| r.status().is_success())
             .unwrap_or(false)
+        {
+            return true;
+        }
+        if s.backend == BackendKind::Ollama {
+            let root = s.base_url.trim_end_matches("/v1");
+            let tags_url = format!("{root}/api/tags");
+            return self
+                .apply_auth(self.http.get(&tags_url), &s)
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+        }
+        false
     }
 }
 
@@ -614,5 +764,40 @@ mod tests {
         assert!(understands_no_think("qwen3-1.7b-gguf"));
         assert!(!understands_no_think("Bonsai-8B-gguf"));
         assert!(!understands_no_think("Gemma-4-E2B-it-GGUF"));
+    }
+
+    #[test]
+    fn ollama_tags_filter_embedding_models_and_apply_ram_cap() {
+        let json = r#"{"models":[
+            {"name":"nomic-embed-text:latest","size":274000000},
+            {"name":"llama3.2:3b","size":2019393189},
+            {"name":"llama3.1:70b","size":42000000000}
+        ]}"#;
+        let parsed: OllamaTagsResponse = serde_json::from_str(json).unwrap();
+        let models = select_ollama_chat_models(parsed.models);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "llama3.2:3b");
+        assert!(models[0].size_known);
+        assert!(!models[0].light);
+    }
+
+    #[test]
+    fn openai_compatible_backends_filter_embeddings_and_mark_size_unknown() {
+        let json = r#"{"data":[
+            {"id":"BAAI/bge-small-en-v1.5"},
+            {"id":"Qwen/Qwen2.5-7B-Instruct"},
+            {"id":"meta-llama/Llama-3.2-3B-Instruct"}
+        ]}"#;
+        let parsed: ModelsResponse = serde_json::from_str(json).unwrap();
+        let models = select_openai_chat_models(parsed.data);
+        let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "Qwen/Qwen2.5-7B-Instruct",
+                "meta-llama/Llama-3.2-3B-Instruct",
+            ]
+        );
+        assert!(models.iter().all(|m| !m.size_known));
     }
 }

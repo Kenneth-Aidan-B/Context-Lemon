@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            args: ''
+          - platform: windows-latest
+            args: ''
+          - platform: macos-latest
+            args: ''
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri app and upload release assets
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'Context-Lemon v__VERSION__'
+          releaseBody: 'Desktop installers (.deb, .AppImage, .rpm, .msi, .exe, .dmg) for Context-Lemon.'
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
+
+  publish-tui:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset: context-lemon-tui-linux-x86_64.tar.gz
+            bin: context-lemon-tui
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: context-lemon-tui-windows-x86_64.zip
+            bin: context-lemon-tui.exe
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            asset: context-lemon-tui-macos-arm64.tar.gz
+            bin: context-lemon-tui
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build TUI binary
+        working-directory: src-tauri
+        run: cargo build --release --no-default-features --features tui --bin context-lemon-tui --target ${{ matrix.target }}
+
+      - name: Package Unix TUI binary
+        if: matrix.platform != 'windows-latest'
+        working-directory: src-tauri/target/${{ matrix.target }}/release
+        run: tar -czvf ../../../../../${{ matrix.asset }} ${{ matrix.bin }}
+
+      - name: Package Windows TUI binary
+        if: matrix.platform == 'windows-latest'
+        working-directory: src-tauri/target/${{ matrix.target }}/release
+        run: Compress-Archive -Path ${{ matrix.bin }} -DestinationPath ../../../../../${{ matrix.asset }}
+
+      - name: Upload TUI release asset
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          files: ${{ matrix.asset }}

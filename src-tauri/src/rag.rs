@@ -98,8 +98,24 @@ pub async fn index_folder(
     cancel: &AtomicBool,
     on_progress: &(dyn Fn(IndexProgress) + Send + Sync),
 ) -> Result<IndexStats, String> {
+    index_folder_with_embedding(store, client, folder, EMBEDDING_MODEL, cancel, on_progress).await
+}
+
+pub async fn index_folder_with_embedding(
+    store: &VectorStore,
+    client: &LemonadeClient,
+    folder: &str,
+    embedding_model: &str,
+    cancel: &AtomicBool,
+    on_progress: &(dyn Fn(IndexProgress) + Send + Sync),
+) -> Result<IndexStats, String> {
+    let embedding_model = if embedding_model.trim().is_empty() {
+        EMBEDDING_MODEL
+    } else {
+        embedding_model.trim()
+    };
     // A model swap invalidates every stored vector, so catch it before doing any work.
-    if store.reset_if_model_changed(EMBEDDING_MODEL) {
+    if store.reset_if_model_changed(embedding_model) {
         store.flush().map_err(|e| e.to_string())?;
     }
 
@@ -209,6 +225,7 @@ pub async fn index_folder(
                 &mut pending,
                 store,
                 client,
+                embedding_model,
                 cancel,
                 &mut files_indexed,
                 &mut chunks_indexed,
@@ -241,6 +258,7 @@ pub async fn index_folder(
         &mut pending,
         store,
         client,
+        embedding_model,
         cancel,
         &mut files_indexed,
         &mut chunks_indexed,
@@ -289,6 +307,7 @@ async fn process_window(
     pending: &mut Vec<PendingFile>,
     store: &VectorStore,
     client: &LemonadeClient,
+    embedding_model: &str,
     cancel: &AtomicBool,
     files_indexed: &mut usize,
     chunks_indexed: &mut usize,
@@ -317,7 +336,7 @@ async fn process_window(
         }
 
         let texts: Vec<String> = batch.iter().map(|item| item.span.text.clone()).collect();
-        match client.embed(&texts, EMBEDDING_MODEL).await {
+        match client.embed(&texts, embedding_model).await {
             Ok(embeddings) => {
                 for (item, embedding) in batch.iter().zip(embeddings) {
                     results[item.file_idx].push((item.span.clone(), embedding));
@@ -329,7 +348,7 @@ async fn process_window(
             // per chunk so only the oversized one needs the slower, splitting path.
             Err(e) if e.starts_with(lemonade::EMBED_TOO_LARGE_PREFIX) => {
                 for item in batch {
-                    let resolved = embed_span_resilient(client, item.span.clone()).await?;
+                    let resolved = embed_span_resilient(client, embedding_model, item.span.clone()).await?;
                     results[item.file_idx].extend(resolved);
                 }
             }
@@ -403,13 +422,14 @@ async fn process_window(
 /// is more ceremony than this needs.
 async fn embed_span_resilient(
     client: &LemonadeClient,
+    embedding_model: &str,
     span: chunker::ChunkSpan,
 ) -> Result<Vec<(chunker::ChunkSpan, Vec<f32>)>, String> {
     let mut pending: Vec<(chunker::ChunkSpan, u32)> = vec![(span, 0)];
     let mut out = Vec::new();
 
     while let Some((piece, depth)) = pending.pop() {
-        match client.embed(&[piece.text.clone()], EMBEDDING_MODEL).await {
+        match client.embed(&[piece.text.clone()], embedding_model).await {
             Ok(mut embeddings) => {
                 let embedding = embeddings.pop().unwrap_or_default();
                 out.push((piece, embedding));
@@ -475,13 +495,28 @@ pub async fn ask(
     question: &str,
     chat_model: &str,
 ) -> Result<AskResponse, String> {
+    ask_with_embedding(store, client, question, chat_model, EMBEDDING_MODEL).await
+}
+
+pub async fn ask_with_embedding(
+    store: &VectorStore,
+    client: &LemonadeClient,
+    question: &str,
+    chat_model: &str,
+    embedding_model: &str,
+) -> Result<AskResponse, String> {
     let trimmed = question.trim();
     if trimmed.is_empty() {
         return Err("Question cannot be empty".to_string());
     }
+    let embedding_model = if embedding_model.trim().is_empty() {
+        EMBEDDING_MODEL
+    } else {
+        embedding_model.trim()
+    };
 
     let query_embedding = client
-        .embed(&[trimmed.to_string()], EMBEDDING_MODEL)
+        .embed(&[trimmed.to_string()], embedding_model)
         .await?
         .into_iter()
         .next()

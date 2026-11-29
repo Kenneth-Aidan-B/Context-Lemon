@@ -314,3 +314,14 @@ button:active {
     background-color: #0f0f0f69;
   }
 }
+
+.backend-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+.backend-row select,
+.backend-row input {
+  flex: 1 1 160px;
+}
