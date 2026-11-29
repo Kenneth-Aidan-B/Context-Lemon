@@ -92,12 +92,12 @@ jobs:
       - name: Package Unix TUI binary
         if: matrix.platform != 'windows-latest'
         working-directory: src-tauri/target/${{ matrix.target }}/release
-        run: tar -czvf ../../../../../${{ matrix.asset }} ${{ matrix.bin }}
+        run: tar -czvf ../../../../${{ matrix.asset }} ${{ matrix.bin }}
 
       - name: Package Windows TUI binary
         if: matrix.platform == 'windows-latest'
         working-directory: src-tauri/target/${{ matrix.target }}/release
-        run: Compress-Archive -Path ${{ matrix.bin }} -DestinationPath ../../../../../${{ matrix.asset }}
+        run: Compress-Archive -Path ${{ matrix.bin }} -DestinationPath ../../../../${{ matrix.asset }}
 
       - name: Upload TUI release asset
         uses: softprops/action-gh-release@v2
