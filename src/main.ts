@@ -22,6 +22,7 @@ interface ChatModel {
 }
 
 interface IndexStatus {
+  compatible: boolean;
   files: number;
   chunks: number;
   resident_bytes: number;
@@ -50,6 +51,8 @@ interface IndexProgressDetail {
 }
 
 interface Source {
+  id: number;
+  excerpt: string;
   file: string;
   start_line: number;
   end_line: number;
@@ -58,6 +61,7 @@ interface Source {
 interface AskResponse {
   answer: string;
   sources: Source[];
+  retrieved: Source[];
 }
 
 const folderListEl = document.querySelector<HTMLUListElement>("#folder-list")!;
@@ -230,9 +234,12 @@ const BACKEND_DEFAULTS: Record<BackendKind, { url: string; embed: string }> = {
   sglang: { url: "http://localhost:30000/v1", embed: "BAAI/bge-small-en-v1.5" },
 };
 
+let savedUrl = "";
 function renderBackendConfig(config: Config) {
+  savedUrl = config.lemonade_url;
   backendSelect.value = config.backend ?? "lemonade";
   backendUrlInput.value = config.lemonade_url;
+  showDestination();
   embedModelInput.value = config.embedding_model ?? BACKEND_DEFAULTS[backendSelect.value as BackendKind].embed;
 }
 
@@ -250,6 +257,7 @@ async function refreshIndexStatus() {
   try {
     const status = await invoke<IndexStatus>("get_index_status");
     indexStatusEl.textContent =
+      !status.compatible ? "Embedding settings changed. Rebuild all folders before asking." :
       `${status.files} file(s) indexed · ${status.chunks} chunk(s) · ` +
       `${formatBytes(status.resident_bytes)} RAM`;
   } catch (err) {
@@ -318,7 +326,7 @@ function renderModelOptions(models: ChatModel[], selected: string) {
 function renderModelHint(models: ChatModel[], selected: string) {
   const model = models.find((m) => m.id === selected);
   if (!model) {
-    modelHintEl.textContent = `${selected} is no longer installed in Lemonade — pick another model.`;
+    modelHintEl.textContent = `${selected} is unavailable on the saved server — pick another model.`;
     return;
   }
   const context = model.max_context_window
@@ -360,7 +368,7 @@ modelSelect.addEventListener("change", async () => {
     // measured ~38s here. Without saying so, that first wait sits behind an unexplained
     // "Thinking…" and reads as the app having hung.
     modelHintEl.textContent =
-      `Switched to ${model}. The first answer may take longer while Lemonade loads it.`;
+      `Switched to ${model}. The first answer may take longer while the server loads it.`;
   } catch (err) {
     // Re-read first so a rejected switch snaps the dropdown back to the model actually
     // in use, and only then report why — refreshing afterwards would overwrite it.
@@ -434,16 +442,43 @@ askForm.addEventListener("submit", async (e) => {
   try {
     const response = await invoke<AskResponse>("ask_question", { question });
     renderAnswer(response.answer);
-    for (const source of response.sources) {
+    const citations = new Map<number, HTMLDetailsElement>();
+    for (const source of response.retrieved) {
+      const cited = response.sources.some(s => s.id === source.id);
       const li = document.createElement("li");
-      const file = document.createElement("code");
-      file.textContent = source.file;
-      const location = document.createElement("span");
-      location.textContent = `lines ${source.start_line}-${source.end_line}`;
-      li.append(file, location);
-      sourcesList.appendChild(li);
+      const details = document.createElement("details");
+      if (cited) citations.set(source.id, details);
+      const summary = document.createElement("summary");
+      summary.textContent = `${cited ? "Cited" : "Retrieved only"} · [Source ${source.id}] ${source.file} · lines ${source.start_line}–${source.end_line}`;
+      const excerpt = document.createElement("pre");
+      excerpt.textContent = source.excerpt;
+      details.append(summary, excerpt);
+      li.append(details);
+      sourcesList.append(li);
     }
-    sourcesBox.hidden = response.sources.length === 0;
+    sourcesBox.hidden = !response.retrieved.length;
+    // Walk after Markdown rendering so links inside emphasis work too.
+    const walker = document.createTreeWalker(answerText, NodeFilter.SHOW_TEXT);
+    const nodes: Node[] = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    for (const node of nodes) {
+      const parts = (node.textContent ?? "").split(/(\[Source \d+\])/);
+      if (parts.length === 1) continue;
+      const fragment = document.createDocumentFragment();
+      for (const part of parts) {
+        const target = citations.get(Number(part.match(/^\[Source (\d+)\]$/)?.[1]));
+        if (!target) { fragment.append(part); continue; }
+        const button = document.createElement("button");
+        button.textContent = part;
+        button.onclick = () => {
+          target.open = true;
+          target.querySelector("summary")?.focus();
+          target.scrollIntoView({ block: "nearest" });
+        };
+        fragment.append(button);
+      }
+      node.parentNode?.replaceChild(fragment, node);
+    }
   } catch (err) {
     renderAnswer(`**Error:** ${err}`);
   } finally {
@@ -453,14 +488,55 @@ askForm.addEventListener("submit", async (e) => {
   }
 });
 
+function showDestination() {
+  const label = document.querySelector<HTMLElement>("#destination")!;
+  function describe(value: string) {
+    const url = new URL(value);
+    const local = ["localhost", "[::1]"].includes(url.hostname) || /^127(\.\d+){3}$/.test(url.hostname);
+    return local ? "Local inference on this computer." :
+      `Remote inference · ${url.host} receives indexed text, questions and retrieved passages.`;
+  }
+  label.textContent = "";
+  try {
+    if (savedUrl) label.textContent = "Saved · " + describe(savedUrl);
+    if (backendUrlInput.value !== savedUrl) {
+      label.textContent += " Pending · " + describe(backendUrlInput.value);
+    }
+  } catch {
+    label.textContent += " Enter an inference URL including http:// and the API path.";
+  }
+}
+backendUrlInput.oninput = showDestination;
+
+const check = document.querySelector<HTMLButtonElement>("#check")!;
+const setup = document.querySelector<HTMLElement>("#setup")!;
+check.onclick = async () => {
+  check.disabled = true;
+  setup.textContent = "Testing server, embedding and chat models…";
+  try { setup.textContent = await invoke<string>("check_setup"); }
+  catch (err) { setup.textContent = String(err); }
+  finally { check.disabled = false; }
+};
+
+const rebuild = document.querySelector<HTMLButtonElement>("#rebuild")!;
+rebuild.onclick = async () => {
+  rebuild.disabled = true;
+  indexStatusEl.textContent = "Rebuilding all folders…";
+  try {
+    await invoke("rebuild_all");
+    await refreshIndexStatus();
+  } catch (err) { indexStatusEl.textContent = `Rebuild failed: ${err}`; }
+  finally { rebuild.disabled = false; }
+};
+
 async function checkLemonade() {
   try {
     const reachable = await invoke<boolean>("check_lemonade");
     statusEl.textContent = reachable
-      ? "Connected to Lemonade server."
-      : "Lemonade server not reachable at localhost:13305.";
+      ? "Connected to the saved inference server."
+      : "Server unreachable. Check the saved setup.";
   } catch {
-    statusEl.textContent = "Lemonade server not reachable at localhost:13305.";
+    statusEl.textContent = "Server unreachable. Check the saved setup.";
   }
 }
 
@@ -472,6 +548,7 @@ refreshModels();
 backendSelect.addEventListener("change", () => {
   const kind = backendSelect.value as BackendKind;
   backendUrlInput.value = BACKEND_DEFAULTS[kind].url;
+  showDestination();
   embedModelInput.value = BACKEND_DEFAULTS[kind].embed;
 });
 
@@ -484,6 +561,9 @@ backendSaveBtn.addEventListener("click", async () => {
       embeddingModel: embedModelInput.value,
       apiKey: null,
     });
+    await refreshConfig();
+    await refreshIndexStatus();
+    setup.textContent = "Check saved setup. If embedding settings changed, rebuild all folders.";
     await checkLemonade();
     await refreshModels();
   } catch (err) {

@@ -14,6 +14,7 @@ pub fn get_config(state: State<'_, ConfigState>) -> Config {
 
 #[derive(Debug, Serialize, Clone)]
 pub struct IndexStatus {
+    compatible: bool,
     pub files: usize,
     pub chunks: usize,
     /// Heap held by the index. Shown in the UI so the memory-budget claim is
@@ -22,9 +23,15 @@ pub struct IndexStatus {
 }
 
 #[tauri::command]
-pub async fn get_index_status(store: State<'_, VectorStore>) -> Result<IndexStatus, String> {
+pub async fn get_index_status(
+    store: State<'_, VectorStore>,
+    state: State<'_, ConfigState>,
+    client: State<'_, LemonadeClient>,
+) -> Result<IndexStatus, String> {
     let (files, chunks) = store.stats();
+    let cfg = state.0.lock().unwrap();
     Ok(IndexStatus {
+        compatible: store.compatible(&client.space(cfg.effective_embedding_model())),
         files,
         chunks,
         resident_bytes: store.resident_bytes(),
@@ -45,6 +52,7 @@ pub async fn remove_folder(
     folder: String,
 ) -> Result<Config, String> {
     jobs.cancel(&folder);
+    let _operation = crate::OPERATION.lock().await;
 
     let remaining = {
         let mut cfg = config_state.0.lock().unwrap();
@@ -70,6 +78,7 @@ pub async fn index_folder_command(
     jobs: State<'_, IndexJobs>,
     folder: String,
 ) -> Result<IndexStats, String> {
+    let _operation = crate::OPERATION.lock().await;
     let embedding_model = {
         config_state
             .0
@@ -114,6 +123,7 @@ pub async fn ask_question(
     config_state: State<'_, ConfigState>,
     question: String,
 ) -> Result<AskResponse, String> {
+    let _operation = crate::OPERATION.lock().await;
     let (chat_model, embedding_model) = {
         let cfg = config_state.0.lock().unwrap();
         (
@@ -162,6 +172,7 @@ pub async fn set_backend_config(
     embedding_model: Option<String>,
     api_key: Option<String>,
 ) -> Result<Config, String> {
+    let _operation = crate::OPERATION.lock().await;
     let clean_url = base_url.trim().trim_end_matches('/').to_string();
     let final_url = if clean_url.is_empty() {
         backend.default_url().to_string()
@@ -174,9 +185,8 @@ pub async fn set_backend_config(
         if t.is_empty() { None } else { Some(t) }
     });
 
-    client.configure(backend, final_url.clone(), clean_key.clone());
-
-    let mut cfg = config_state.0.lock().unwrap();
+    let mut current = config_state.0.lock().unwrap();
+    let mut cfg = current.clone();
     cfg.backend = backend;
     cfg.lemonade_url = final_url;
     cfg.api_key = clean_key;
@@ -191,7 +201,41 @@ pub async fn set_backend_config(
         cfg.embedding_model = backend.default_embedding_model().to_string();
     }
     config::save(&cfg).map_err(|e| e.to_string())?;
-    Ok(cfg.clone())
+    client.configure(backend, cfg.lemonade_url.clone(), cfg.api_key.clone());
+    *current = cfg.clone();
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub async fn check_setup(state: State<'_, ConfigState>) -> Result<String, String> {
+    let cfg = state.0.lock().unwrap().clone();
+    LemonadeClient::from_config(&cfg)
+        .setup(cfg.effective_embedding_model(), &cfg.chat_model)
+        .await
+}
+
+#[tauri::command]
+pub async fn rebuild_all(
+    app: AppHandle,
+    state: State<'_, ConfigState>,
+    store: State<'_, VectorStore>,
+) -> Result<IndexStats, String> {
+    let _operation = crate::OPERATION.lock().await;
+    let cfg = state.0.lock().unwrap().clone();
+    let progress = |p: rag::IndexProgress| {
+        let _ = app.emit("index-progress-detail", p);
+    };
+    let result = rag::rebuild(
+        &store,
+        &LemonadeClient::from_config(&cfg),
+        &cfg.folders,
+        cfg.effective_embedding_model(),
+        &std::sync::atomic::AtomicBool::new(false),
+        &progress,
+    )
+    .await?;
+    let _ = app.emit("index-updated", store.stats());
+    Ok(result)
 }
 
 #[tauri::command]

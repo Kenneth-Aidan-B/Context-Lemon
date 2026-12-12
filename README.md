@@ -3,14 +3,13 @@
 [![CI](https://github.com/Kenneth-Aidan-B/Context-Lemon/actions/workflows/ci.yml/badge.svg)](https://github.com/Kenneth-Aidan-B/Context-Lemon/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D4.svg)](#quick-start)
-[![AI: 100% local](https://img.shields.io/badge/AI-100%25_local-5A45FF.svg)](#privacy-boundary)
+[![AI: local by default](https://img.shields.io/badge/AI-local_by_default-5A45FF.svg)](#privacy-boundary)
 
 **Give Lemonade private memory over your local files.**
 
-Context-Lemon is a lightweight, fully local, folder-aware RAG and memory layer for
+Context-Lemon is a lightweight, local-first, folder-aware RAG and memory layer for
 [AMD Lemonade](https://lemonade-server.ai/). It continuously indexes local files and
-produces grounded answers with file-and-line citations—without sending documents to
-the cloud.
+shows file-and-line citations. Inference runs on localhost by default.
 
 > **The citation is the product.** An answer you cannot trace back to the source is
 > not useful.
@@ -47,12 +46,22 @@ lemonade pull Bonsai-8B-gguf
 ```
 
 Download the latest Windows executable from
-[Context-Lemon v0.3.0](https://github.com/Kenneth-Aidan-B/Context-Lemon/releases/tag/v0.3.0)
+[the latest Context-Lemon release](https://github.com/Kenneth-Aidan-B/Context-Lemon/releases/latest)
 and launch it. The current executable is unsigned, so Windows may display a
 SmartScreen warning. Lemonade Server and the models are installed separately and are
 not bundled with the application.
 
 To run from source instead, see [Build from source](#build-from-source).
+
+Choose **Check saved setup** or run `context-lemon-tui --check` to test the server
+and both models with short requests. Apply settings before checking. Localhost
+keeps inference on this machine. Remote servers receive indexed text, questions,
+file paths and excerpts. Use only a trusted destination and network.
+
+After upgrading from v0.4 or changing the backend, URL or embedding model,
+choose **Rebuild all folders** or run `context-lemon-tui --rebuild` with the
+desired backend settings. This requires space for a second index. If it fails,
+restore the previous settings to use the previous compatible index.
 
 ### Try the bundled demo
 
@@ -61,8 +70,10 @@ automatically. Ask:
 
 > What port does the Nightingale gateway listen on by default?
 
-The expected answer is port `7913`, with `sample/faq.md` ranked among the citations.
-This is a real quality-test case, not a hard-coded response.
+Look for port `7913`. Click a [Source N] reference to inspect the excerpt
+sent with the question. “Retrieved only” means the answer did not cite that
+passage. A valid reference identifies a passage but cannot guarantee that it
+supports the claim. From a checkout, try `context-lemon-tui --index ./sample`.
 
 ### Terminal UI & CLI (`context-lemon-tui`)
 
@@ -112,7 +123,7 @@ Context-Lemon currently indexes UTF-8 text files with the following extensions:
   `node_modules`, `target`, `dist`, `build`, `.next`, `vendor`, `__pycache__`,
   `.venv`, `venv`, `.idea`, and `.vscode`
 - PDF, DOCX, PPTX, XLSX, image, audio, and video ingestion is not supported
-- Files are indexed incrementally; unchanged content is not re-embedded
+- Startup and watcher scans reuse unchanged files. Explicit rebuilds re-embed every file.
 - Changes inside watched folders trigger automatic re-indexing after a short debounce
 - Chunking targets approximately 1,400 characters with about 250 characters of
   overlap; long lines and oversized embedding inputs are split automatically
@@ -121,7 +132,7 @@ Context-Lemon currently indexes UTF-8 text files with the following extensions:
 
 ```mermaid
 flowchart LR
-    subgraph Local["Your machine — no document data leaves it"]
+    subgraph Local["Default setup on localhost"]
         F[Local folders] --> W[Gitignore-aware walker<br/>and file watcher]
         W --> C[Chunking, hashing,<br/>and reconciliation]
         C --> E[Lemonade<br/>/v1/embeddings]
@@ -136,8 +147,7 @@ flowchart LR
     end
 ```
 
-Both model calls go to Lemonade. Context-Lemon does not call a hosted model, cloud
-embedding API, or remote vector database.
+Both model calls use the configured inference server. The index stays on disk locally.
 
 ## Why the engineering matters
 
@@ -149,8 +159,9 @@ embedding API, or remote vector database.
   failed load preserves the old data as `index.bin.corrupt` for diagnosis.
 - **Cancellable.** Removing a folder cancels in-flight work, with a second check under
   the store lock so cancelled jobs cannot repopulate purged data.
-- **Model-aware.** The index records the embedding model and resets when the model
-  changes, preventing retrieval across incompatible vector spaces.
+- **Model-aware.** Queries and incremental writes require a matching backend,
+  endpoint and embedding model. A full rebuild replaces the index only after
+  every configured folder succeeds.
 - **Resilient to dense files.** Oversized embedding inputs are isolated, split at
   UTF-8-safe boundaries, and retried without failing the rest of the batch.
 - **Resilient to transient failures.** A dropped local connection is retried with
@@ -315,9 +326,10 @@ The Windows CI workflow also type-checks and builds the frontend with `npm run b
 
 ## Privacy boundary
 
-All indexed content stays on the local machine. Context-Lemon sends embeddings and
-chat requests only to the configured Lemonade Server URL, which defaults to
-`http://localhost:13305/v1`. Models and Lemonade Server are installed separately and
+The index stays local. The inference server receives document text for embedding,
+and questions, file paths and passages for chat. The default is
+`http://localhost:13305/v1`. A remote HTTP URL sends this data over the network
+without transport encryption. Models and Lemonade Server are installed separately and
 are not redistributed by this repository.
 
 Local state is stored under:

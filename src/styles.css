@@ -325,3 +325,8 @@ button:active {
 .backend-row input {
   flex: 1 1 160px;
 }
+
+.sources-box details { min-width: 0; overflow-wrap: anywhere; }
+.sources-box summary { cursor: pointer; }
+.sources-box pre { white-space: pre-wrap; }
+.answer-content button { padding: 0.1em 0.4em; font-size: inherit; }

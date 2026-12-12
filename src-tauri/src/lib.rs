@@ -1,5 +1,9 @@
 #[cfg(feature = "gui")]
 mod commands;
+// Serialize desktop mutations and queries across awaits, including watcher jobs,
+// so a settings change cannot redirect the next batch of a running operation.
+#[cfg(feature = "gui")]
+static OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub mod config;
 pub mod indexing;
 pub mod jobs;
@@ -57,6 +61,8 @@ pub fn run() {
             commands::add_folder_dialog,
             commands::index_folder_command,
             commands::ask_question,
+            commands::check_setup,
+            commands::rebuild_all,
             commands::check_lemonade,
             commands::list_chat_models,
             commands::set_chat_model,
@@ -160,6 +166,7 @@ fn locate_sample_folder(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
 
 #[cfg(feature = "gui")]
 pub(crate) async fn run_index_job(app: &tauri::AppHandle, folder: &str) {
+    let _operation = OPERATION.lock().await;
     let store = app.state::<VectorStore>();
     let client = app.state::<LemonadeClient>();
     let config_state = app.state::<ConfigState>();
@@ -174,6 +181,16 @@ pub(crate) async fn run_index_job(app: &tauri::AppHandle, folder: &str) {
             .to_string()
     };
 
+    if !config_state
+        .0
+        .lock()
+        .unwrap()
+        .folders
+        .iter()
+        .any(|f| f == folder)
+    {
+        return;
+    }
     let token = jobs.start(folder);
     let _ = app.emit("index-progress", folder);
     let progress_app = app.clone();
@@ -221,14 +238,8 @@ fn seed_and_backfill_index(app: &tauri::AppHandle) {
         return;
     }
 
-    let (_, chunks) = app.state::<VectorStore>().stats();
-    let index_is_empty = chunks == 0;
-
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        if !index_is_empty {
-            return;
-        }
         for folder in folders {
             run_index_job(&app_handle, &folder).await;
         }

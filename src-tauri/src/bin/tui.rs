@@ -158,9 +158,19 @@ impl App {
             self.status = "No watched folders to index — press [a] to add one.".to_string();
             return;
         }
-        for folder in folders {
-            self.index_folder(&folder).await;
-        }
+        self.status = match rag::rebuild(
+            &self.store,
+            &self.client,
+            &folders,
+            self.config.effective_embedding_model(),
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+        .await
+        {
+            Ok(s) => format!("Rebuilt {} files", s.files_indexed),
+            Err(e) => e,
+        };
     }
 
     async fn ask(&mut self, question: &str) {
@@ -207,6 +217,8 @@ fn print_help() {
          Local folder-aware RAG for Lemonade, Ollama, vLLM, and SGLang.\n\n\
          USAGE:\n\
          \tcontext-lemon-tui                 Launch interactive terminal UI\n\
+         \tcontext-lemon-tui --check         Probe server, embeddings and chat\n\
+         \tcontext-lemon-tui --rebuild       Replace index from all configured folders\n\
          \tcontext-lemon-tui --status        Show backend, model, and index status\n\
          \tcontext-lemon-tui --index <DIR>   Add and index a folder\n\
          \tcontext-lemon-tui --ask <QUERY>   Ask a question and print cited answer\n\
@@ -251,6 +263,8 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = config::load();
     let mut ask_query: Option<String> = None;
     let mut index_dir: Option<String> = None;
+    let mut check = false;
+    let mut rebuild = false;
     let mut show_status = false;
 
     let mut i = 0;
@@ -280,6 +294,14 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 ask_query = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--check" => {
+                check = true;
+                i += 1;
+            }
+            "--rebuild" => {
+                rebuild = true;
+                i += 1;
+            }
             "--status" => {
                 show_status = true;
                 i += 1;
@@ -291,11 +313,39 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let store = VectorStore::open(config::index_path());
     let client = LemonadeClient::from_config(&cfg);
 
+    eprintln!(
+        "Inference destination: {} ({})",
+        cfg.lemonade_url,
+        client.destination()
+    );
+    if check {
+        println!(
+            "{}",
+            client
+                .setup(cfg.effective_embedding_model(), &cfg.chat_model)
+                .await?
+        );
+    }
+    if rebuild {
+        let stats = rag::rebuild(
+            &store,
+            &client,
+            &cfg.folders,
+            cfg.effective_embedding_model(),
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+        .await?;
+        println!("Rebuilt {} files", stats.files_indexed);
+    }
     if show_status {
         let reachable = client.is_reachable().await;
         let (files, chunks) = store.stats();
         println!("Backend:   {} ({})", cfg.backend.display_name(), cfg.lemonade_url);
         println!("Reachable: {reachable}");
+        if !store.compatible(&client.space(cfg.effective_embedding_model())) {
+            println!("Incompatible index. Run --rebuild to use these settings.");
+        }
         println!("Chat:      {}", cfg.chat_model);
         println!("Embed:     {}", cfg.effective_embedding_model());
         println!(
@@ -345,7 +395,10 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if !resp.sources.is_empty() {
             println!("Sources:");
             for s in resp.sources {
-                println!("  - {} (lines {}-{})", s.file, s.start_line, s.end_line);
+                println!(
+                    "  - [Source {}] {} (lines {}-{})",
+                    s.id, s.file, s.start_line, s.end_line
+                );
             }
         }
     }
@@ -516,9 +569,10 @@ fn draw_ui(f: &mut ratatui::Frame, app: &App) {
         Span::styled(" Context-Lemon TUI ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         conn_badge,
         Span::raw(format!(
-            "  {} ({})  |  Chat: {}  |  Embed: {}  |  Index: {} files, {} chunks ({})",
+            "  {} ({}, {})  |  Chat: {}  |  Embed: {}  |  Index: {} files, {} chunks ({})",
             app.config.backend.display_name(),
             app.config.lemonade_url,
+            app.client.destination(),
             app.config.chat_model,
             app.config.effective_embedding_model(),
             files,
@@ -603,9 +657,11 @@ fn draw_ui(f: &mut ratatui::Frame, app: &App) {
     } else {
         app.sources
             .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                ListItem::new(format!("[{}] {} (lines {}-{})", i + 1, s.file, s.start_line, s.end_line))
+            .map(|s| {
+                ListItem::new(format!(
+                    "[Source {}] {} (lines {}-{})",
+                    s.id, s.file, s.start_line, s.end_line
+                ))
             })
             .collect()
     };

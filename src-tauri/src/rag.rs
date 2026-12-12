@@ -101,6 +101,45 @@ pub async fn index_folder(
     index_folder_with_embedding(store, client, folder, EMBEDDING_MODEL, cancel, on_progress).await
 }
 
+pub async fn rebuild(
+    store: &VectorStore,
+    client: &LemonadeClient,
+    folders: &[String],
+    model: &str,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(IndexProgress) + Send + Sync),
+) -> Result<IndexStats, String> {
+    if folders.is_empty() {
+        return Err("Add a folder first".into());
+    }
+    let (_dir, stage) = store.staging().map_err(|e| e.to_string())?;
+    let mut total = IndexStats {
+        files_indexed: 0,
+        chunks_indexed: 0,
+        files_skipped_unchanged: 0,
+        files_failed: 0,
+        files_purged: 0,
+        cancelled: false,
+    };
+    for folder in folders {
+        let s =
+            index_folder_with_embedding(&stage, client, folder, model, cancel, progress).await?;
+        if s.cancelled || s.files_failed > 0 {
+            return Err(format!(
+                "Rebuild incomplete in {folder}. Previous index retained."
+            ));
+        }
+        total.files_indexed += s.files_indexed;
+        total.chunks_indexed += s.chunks_indexed;
+        total.files_skipped_unchanged += s.files_skipped_unchanged;
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Rebuild cancelled".into());
+    }
+    store.publish(stage).map_err(|e| e.to_string())?;
+    Ok(total)
+}
+
 pub async fn index_folder_with_embedding(
     store: &VectorStore,
     client: &LemonadeClient,
@@ -114,13 +153,12 @@ pub async fn index_folder_with_embedding(
     } else {
         embedding_model.trim()
     };
-    // A model swap invalidates every stored vector, so catch it before doing any work.
-    if store.reset_if_model_changed(embedding_model) {
-        store.flush().map_err(|e| e.to_string())?;
+    let space = client.space(embedding_model);
+    if !store.compatible(&space) {
+        return Err("Embedding settings changed. Rebuild all folders first.".into());
     }
-
-    let root = Path::new(folder);
-    let files = walker::walk_folder(root);
+    store.reset_if_model_changed(&space);
+    let files = walker::checked_walk(Path::new(folder))?;
     let files_total = files.len();
 
     // Anything previously indexed under this folder that the walk no longer yields
@@ -179,7 +217,7 @@ pub async fn index_folder_with_embedding(
         let path_str = file_path.to_string_lossy().to_string();
         let metadata = match fs::metadata(&file_path) {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(e) => return Err(e.to_string()),
         };
         let mtime = metadata.modified().map(unix_time).unwrap_or(0);
 
@@ -368,7 +406,7 @@ async fn process_window(
         let mut new_chunks = Vec::with_capacity(embedded.len());
         let mut dropped = 0usize;
         for (span, embedding) in embedded {
-            if embedding.is_empty() {
+            if embedding.iter().all(|x| *x == 0.0) {
                 dropped += 1;
                 continue;
             }
@@ -476,6 +514,8 @@ fn split_span(span: &chunker::ChunkSpan) -> (chunker::ChunkSpan, chunker::ChunkS
 
 #[derive(Debug, Serialize, Clone)]
 pub struct Source {
+    pub id: usize,
+    pub excerpt: String,
     pub file: String,
     pub start_line: usize,
     pub end_line: usize,
@@ -485,6 +525,7 @@ pub struct Source {
 pub struct AskResponse {
     pub answer: String,
     pub sources: Vec<Source>,
+    pub retrieved: Vec<Source>,
 }
 
 /// `chat_model` is the user's current pick rather than a constant, so switching models
@@ -515,6 +556,9 @@ pub async fn ask_with_embedding(
         embedding_model.trim()
     };
 
+    if !store.compatible(&client.space(embedding_model)) {
+        return Err("Embedding settings changed. Rebuild all folders first.".into());
+    }
     let query_embedding = client
         .embed(&[trimmed.to_string()], embedding_model)
         .await?
@@ -532,6 +576,7 @@ pub async fn ask_with_embedding(
         return Ok(AskResponse {
             answer: "No indexed files yet — add a folder first.".to_string(),
             sources: Vec::new(),
+            retrieved: Vec::new(),
         });
     }
 
@@ -547,6 +592,8 @@ pub async fn ask_with_embedding(
             chunk.text
         ));
         sources.push(Source {
+            id: i + 1,
+            excerpt: chunk.text.clone(),
             file: chunk.file_path.clone(),
             start_line: chunk.start_line,
             end_line: chunk.end_line,
@@ -563,5 +610,90 @@ pub async fn ask_with_embedding(
 
     let answer = client.chat(chat_model, system, &user).await?;
 
-    Ok(AskResponse { answer, sources })
+    Ok(validate(answer, sources))
+}
+
+fn validate(answer: String, retrieved: Vec<Source>) -> AskResponse {
+    let mut sources = Vec::new();
+    let mut parts = answer.split("[Source ");
+    let mut answer = parts.next().unwrap().to_owned();
+    for part in parts {
+        if let Some((number, tail)) = part.split_once(']') {
+            if let Some(s) = retrieved.iter().find(|s| number == s.id.to_string()) {
+                if !sources.iter().any(|c: &Source| c.id == s.id) {
+                    sources.push(s.clone());
+                }
+                answer.push_str(&format!("[Source {}]", s.id));
+            } else {
+                answer.push_str("[invalid citation]");
+            }
+            answer.push_str(tail);
+        } else {
+            answer.push_str("[invalid citation] ");
+            answer.push_str(part);
+        }
+    }
+    if sources.is_empty() && !retrieved.is_empty() {
+        answer.push_str(
+            "\n\nNo valid citations. Check retrieved passages before relying on this answer.",
+        );
+    }
+    AskResponse {
+        answer,
+        sources,
+        retrieved,
+    }
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+
+    fn passages() -> Vec<Source> {
+        ["recipes", "gateway port 7913"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| Source {
+                id: i + 1,
+                file: format!("{i}.md"),
+                start_line: 3,
+                end_line: 4,
+                excerpt: text.into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn citations_preserve_prompt_ids_and_exclude_irrelevant_hits() {
+        let response = validate("7913 [Source 2] [Source 2] [Source 99]".into(), passages());
+        assert_eq!(response.retrieved.len(), 2);
+        assert_eq!(response.sources.len(), 1);
+        let s = &response.sources[0];
+        assert_eq!(
+            (
+                s.id,
+                s.file.as_str(),
+                s.start_line,
+                s.end_line,
+                s.excerpt.as_str()
+            ),
+            (2, "1.md", 3, 4, "gateway port 7913")
+        );
+        assert!(response.answer.contains("invalid citation"));
+    }
+
+    #[test]
+    fn missing_or_malformed_references_never_promote_retrieval() {
+        for answer in [
+            "unknown",
+            "[Source 0]",
+            "[Source x]",
+            "[Source 1",
+            "[Source 01]",
+        ] {
+            let response = validate(answer.into(), passages());
+            assert!(response.sources.is_empty());
+            assert!(response.answer.contains("No valid citations"));
+        }
+    }
 }

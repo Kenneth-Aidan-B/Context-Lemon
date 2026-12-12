@@ -15,17 +15,21 @@
   <body>
     <main class="container">
       <h1>Context-Lemon</h1>
-      <p class="subtitle">Private memory for Lemonade — grounded in your local files.</p>
+      <p class="subtitle">Ask questions about your indexed files.</p>
 
       <section>
         <h2>Watched Folders</h2>
         <ul id="folder-list"></ul>
         <button id="add-folder-btn" type="button">+ Add Folder</button>
+        <button id="rebuild">Rebuild all folders</button>
         <p id="index-status"></p>
       </section>
 
       <section>
         <h2>Inference Backend</h2>
+        <p id="destination"></p>
+        <button id="check">Check saved setup</button>
+        <p id="setup" role="status">First launch adds the Nightingale sample. Try asking “What is the default gateway port?”</p>
         <div class="backend-row">
           <select id="backend-select" aria-label="Inference backend">
             <option value="lemonade">Lemonade (localhost:13305)</option>
@@ -56,7 +60,7 @@
         <div id="answer-box" class="answer-box" hidden>
           <div id="answer-text" class="answer-content" aria-live="polite"></div>
           <div id="sources-box" class="sources-box" hidden>
-            <h3>Sources</h3>
+            <h3>Evidence</h3>
             <ul id="sources-list"></ul>
           </div>
         </div>

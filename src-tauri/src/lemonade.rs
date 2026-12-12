@@ -242,6 +242,7 @@ fn parse_embeddings_response(
     expected_len: usize,
 ) -> Result<Vec<Vec<f32>>, String> {
     match serde_json::from_str::<EmbeddingsResponse>(body) {
+        Ok(_) if !status.is_success() => Err(format!("Embedding server returned {status}")),
         Ok(parsed) => {
             let mut ordered: Vec<Vec<f32>> = vec![Vec::new(); expected_len];
             for (pos, item) in parsed.data.into_iter().enumerate() {
@@ -294,6 +295,7 @@ impl LemonadeClient {
 
     pub fn with_backend(backend: BackendKind, base_url: String, api_key: Option<String>) -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()
             .expect("failed to build reqwest client");
@@ -305,6 +307,52 @@ impl LemonadeClient {
             }),
             http,
         }
+    }
+
+    pub fn destination(&self) -> &'static str {
+        let local = reqwest::Url::parse(&self.current_settings().base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_owned()))
+            .is_some_and(|h| {
+                h == "localhost"
+                    || h.trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|a| a.is_loopback())
+            });
+        if local {
+            "localhost"
+        } else {
+            "remote · sends document text and questions off device"
+        }
+    }
+
+    pub fn space(&self, model: &str) -> String {
+        let s = self.current_settings();
+        serde_json::json!([s.backend, s.base_url, model.trim()]).to_string()
+    }
+
+    pub async fn setup(&self, embedding: &str, chat: &str) -> Result<String, String> {
+        if !self.is_reachable().await {
+            return Err(
+                "Cannot list models. Start the server and check the URL, /v1 path and API key."
+                    .into(),
+            );
+        }
+        let vectors = self
+            .embed(&["setup check".into()], embedding)
+            .await
+            .map_err(|e| {
+                format!("Server reachable. Install or select embedding model {embedding}: {e}")
+            })?;
+        if !vectors.first().is_some_and(|v| v.iter().any(|x| *x != 0.0)) {
+            return Err(format!("Check {embedding}: unusable embedding"));
+        }
+        self.chat(chat, "Answer briefly.", "Reply OK")
+            .await
+            .map_err(|e| format!("Embeddings ready. Install or select chat model {chat}: {e}"))?;
+        Ok(format!(
+            "Server ready · {embedding} and {chat} responded. Try the Nightingale sample."
+        ))
     }
 
     pub fn configure(&self, backend: BackendKind, base_url: String, api_key: Option<String>) {

@@ -42,6 +42,13 @@ pub fn is_indexable_path(path: &Path) -> bool {
 }
 
 pub fn walk_folder(root: &Path) -> Vec<PathBuf> {
+    checked_walk(root).unwrap_or_default()
+}
+
+pub fn checked_walk(root: &Path) -> Result<Vec<PathBuf>, String> {
+    if !root.is_dir() {
+        return Err(format!("Folder unavailable: {}", root.display()));
+    }
     let mut files = Vec::new();
     let walker = WalkBuilder::new(root)
         .hidden(true)
@@ -58,10 +65,7 @@ pub fn walk_folder(root: &Path) -> Vec<PathBuf> {
         .build();
 
     for result in walker {
-        let entry = match result {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+        let entry = result.map_err(|e| e.to_string())?;
         if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
             continue;
         }
@@ -81,5 +85,5 @@ pub fn walk_folder(root: &Path) -> Vec<PathBuf> {
         }
         files.push(path.to_path_buf());
     }
-    files
+    Ok(files)
 }

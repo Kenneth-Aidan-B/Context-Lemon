@@ -70,3 +70,6 @@ jobs:
 
       - name: Build TUI binary
         run: cargo build --no-default-features --features tui --bin context-lemon-tui
+
+      - name: Test CLI with a disposable inference server
+        run: python3 tests/mock_cli.py target/debug/context-lemon-tui

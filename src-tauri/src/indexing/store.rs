@@ -182,6 +182,44 @@ impl VectorStore {
         }
     }
 
+    pub fn compatible(&self, space: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.data.chunks.is_empty() || inner.data.embedding_model == space
+    }
+
+    pub(crate) fn staging(&self) -> std::io::Result<(tempfile::TempDir, Self)> {
+        let parent = self.path.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let stage = Self::open(dir.path().join("index.bin"));
+        Ok((dir, stage))
+    }
+
+    // The live index is the commit point. Move the synced payload into a fresh
+    // generation first, leaving the old pair intact if either rename fails.
+    pub(crate) fn publish(&self, stage: Self) -> std::io::Result<()> {
+        let mut next = stage.inner.into_inner().unwrap();
+        next.sync_blob()?;
+        next.blob = None;
+        let mut live = self.inner.lock().unwrap();
+        let old = live.data.blob_generation;
+        let generation = old + 1;
+        let destination = blob_path_for(&self.path, generation);
+        if next.data.blob_len > 0 {
+            fs::rename(
+                blob_path_for(&next.index_path, next.data.blob_generation),
+                &destination,
+            )?;
+        }
+        next.index_path = self.path.clone();
+        next.data.blob_generation = generation;
+        write_index_atomically(&self.path, &next.data)?;
+        *live = next;
+        self.dirty.store(false, Ordering::SeqCst);
+        let _ = fs::remove_file(blob_path_for(&self.path, old));
+        Ok(())
+    }
+
     pub fn take_load_error(&self) -> Option<String> {
         self.load_error.lock().unwrap().take()
     }
@@ -197,6 +235,7 @@ impl VectorStore {
         let had_content = !guard.data.chunks.is_empty();
         guard.data.embedding_model = model.to_string();
         if !had_content {
+            guard.data.dim = 0;
             drop(guard);
             self.dirty.store(true, Ordering::SeqCst);
             return false;
@@ -247,7 +286,7 @@ impl VectorStore {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "embedding dimension changed from {} to {dim}; delete the index and re-index",
+                    "embedding dimension changed from {} to {dim}; rebuild all folders",
                     guard.data.dim
                 ),
             ));
@@ -403,7 +442,7 @@ impl VectorStore {
         if guard.data.dim != query_embedding.len() {
             return Err(format!(
                 "embedding dimension mismatch: index holds {}-d vectors but the query \
-                 embedding is {}-d. The embedding model changed — delete the index and re-index.",
+                 embedding is {}-d. The embedding model changed — rebuild all folders.",
                 guard.data.dim,
                 query_embedding.len()
             ));
