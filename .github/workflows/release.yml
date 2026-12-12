@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches: [master]
+    paths: [src-tauri/tauri.conf.json]
     tags:
       - 'v*'
   workflow_dispatch:
@@ -10,7 +12,36 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    # Only the explicit v0.5.0 release commit may publish from master.
+    # A tag created by GITHUB_TOKEN does not start another workflow run.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.ref == 'refs/heads/master' &&
+       github.event.head_commit.message == 'Release Context-Lemon v0.5.0')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create v0.5.0 at the exact release commit
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(jq -r .version src-tauri/tauri.conf.json)" = 0.5.0
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref=refs/tags/v0.5.0 -f sha="$GITHUB_SHA"
+          gh release create v0.5.0 --verify-tag --title 'Context-Lemon v0.5.0' --notes-file - <<'NOTES'
+          - Click a citation to inspect the exact excerpt, file and lines. Retrieved-only passages are labeled separately.
+          - Rebuild all folders safely when switching embedding settings. Startup scans pick up offline edits.
+          - Check the inference server and both models from the desktop or with `--check`.
+
+          **Upgrading from v0.4?** Choose **Rebuild all folders** or run `context-lemon-tui --rebuild` once before asking questions.
+          NOTES
+
   publish-tauri:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +89,7 @@ jobs:
           args: ${{ matrix.args }}
 
   publish-tui:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -101,8 +133,9 @@ jobs:
 
       - name: Upload TUI release asset
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.5.0' }}
           files: ${{ matrix.asset }}

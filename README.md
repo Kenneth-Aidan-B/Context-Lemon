@@ -427,6 +427,10 @@ cargo build --release --no-default-features --features tui --bin context-lemon-t
 
 ## Release status
 
+Version `0.5.0` adds clickable citations with saved excerpts, staged all-folder
+rebuilds, startup reconciliation and inference setup checks. After upgrading,
+use **Rebuild all folders** or `context-lemon-tui --rebuild` once.
+
 Version `0.4.0` adds multi-backend inference support (**Ollama**, **vLLM**, and **SGLang** alongside **Lemonade**), a standalone **`context-lemon-tui`** terminal interface and CLI (`ratatui`), and a multi-OS GitHub Actions release workflow for Linux (`.deb`, `.AppImage`, `.rpm`), Windows, macOS, and TUI binaries.
 
 Version `0.3.0` adds an in-app model picker and changes the default answer model from
